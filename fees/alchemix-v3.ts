@@ -16,7 +16,8 @@ const CREATE_VAULT_EVENT =
   "event CreateVaultV2(address indexed owner, address indexed asset, bytes32 salt, address indexed newVaultV2)";
 const TRANSFER_TOPIC = "0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef";
 const TRANSFER_EVENT = "event Transfer(address indexed from, address indexed to, uint256 value)";
-const WAD = 1e18;
+// performanceFee uses the ERC-4626/Alchemix 1e18 fixed-point denominator.
+const WAD_BI = 1000000000000000000n;
 const DEFAULT_PERFORMANCE_FEE = 150000000000000000;
 
 type AlchemixV3Market = {
@@ -92,6 +93,20 @@ const chainConfig: Record<string, { start: string; factory: string; fromBlock: n
       },
     ],
   },
+  [CHAIN.BASE]: {
+    start: "2026-09-10",
+    factory: "0x2584e8b0616b3e750492c9629a3b27679c410cb9",
+    fromBlock: 51125654,
+    feeReceiver: "0x24E9cbB9DdDa1247ae4b4eEEE3C569A2190ac401",
+    markets: [
+      {
+        myt: "0xb8befe5a6941ca4022a52042075ff269c3c67467",
+        alchemist: "0xeb380d86eed275c9f2ed77745ab1b2ccf364bf7a",
+        transmuter: "0x5b1c7180c630d3b2b6782df70f43ae5ea80425ba",
+        syntheticToken: "0x877014E21c32feA108B6A1f45f367efc9a2d9B9F",
+      },
+    ],
+  },
 };
 
 function topicAddress(address: string) {
@@ -160,10 +175,17 @@ async function addVaultYield(options: FetchOptions, vaults: string[], dailyFees:
     const after = cumulativeIndexAfter[i];
     if (!token || !totalSupply || !decimal || !before || !after) continue;
 
-    const netYield = (Number(after) - Number(before)) * Number(totalSupply) / (10 ** Number(decimal));
-    const performanceFee = (performanceFees[i] != null ? Number(performanceFees[i]) : DEFAULT_PERFORMANCE_FEE) / WAD;
-    if (netYield > 0 && performanceFee > 0 && performanceFee < 1) {
-      const grossYield = netYield / (1 - performanceFee);
+    const totalSupplyBi = BigInt(totalSupply);
+    const decimalBi = BigInt(decimal);
+    const beforeBi = BigInt(before);
+    const afterBi = BigInt(after);
+    const unit = 10n ** decimalBi;
+    const netYield = ((afterBi - beforeBi) * totalSupplyBi) / unit;
+    
+    const performanceFee = performanceFees[i] != null ? BigInt(performanceFees[i]) : BigInt(DEFAULT_PERFORMANCE_FEE);
+    
+    if (netYield > 0n && performanceFee > 0n && performanceFee < WAD_BI) {
+      const grossYield = (netYield * WAD_BI) / (WAD_BI - performanceFee);
       const protocolYield = grossYield - netYield;
       dailyFees.add(token, grossYield, METRIC.ASSETS_YIELDS);
       dailyRevenue.add(token, protocolYield, "MYT Performance Fees");
@@ -175,6 +197,14 @@ async function addVaultYield(options: FetchOptions, vaults: string[], dailyFees:
   }
 }
 
+/**
+ * Fetches the daily fees, revenue, and supply-side revenue for Alchemix V3.
+ * Queries ERC-4626 MYT vault share-price appreciation over the period, scaling it by the on-chain
+ * performanceFee to accurately separate protocol revenue from depositor yields.
+ * Also accounts for Alchemist/Transmuter protocol fees and early-exit penalties.
+ * @param options - The FetchOptions injected by the DefiLlama SDK.
+ * @returns The populated balances object for the day/hour slice.
+ */
 async function fetch(options: FetchOptions): Promise<FetchResultV2> {
   const { factory, fromBlock, feeReceiver, markets } = chainConfig[options.chain];
 

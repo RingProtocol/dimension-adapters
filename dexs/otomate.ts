@@ -43,7 +43,7 @@ const fetch = async (options: FetchOptions) => {
     target: OFFCHAIN_EXCHANGE,
     eventAbi:
       "event BuilderFeePayment(bytes32 indexed subaccount, uint32 indexed builder, uint32 indexed productId, bytes32 digest, int128 feeAmount, int128 feeRate, int128 quoteAmount)",
-    topics: [null as any, null as any, BUILDER_ID_PADDED],
+    topics: [null, null, BUILDER_ID_PADDED],
   });
 
   const dailyFees = createBalances();
@@ -61,13 +61,13 @@ const fetch = async (options: FetchOptions) => {
   const fromBlock = await options.getFromBlock();
   const toBlock = await options.getToBlock();
   const activeVaults = VAULTS.filter(v => v.block <= toBlock);
-  if (activeVaults.length && toBlock > fromBlock) {
-    const before = await pendingYield(options.fromApi, fromBlock);
+  if (activeVaults.length && toBlock >= fromBlock) {
+    const before = await pendingYield(options.fromApi, fromBlock - 1);
     const after = await pendingYield(options.toApi, toBlock);
     const assets = await options.toApi.multiCall({ abi: "address:asset", calls: activeVaults });
     const accrued = await getLogs({
       targets: activeVaults.map(v => v.target),
-      fromBlock: fromBlock + 1,
+      fromBlock,
       toBlock,
       eventAbi: "event YieldAccrued(uint256 accruedYield, uint256 newFeesFromYield, uint256 newVaultBalance)",
       onlyArgs: false,

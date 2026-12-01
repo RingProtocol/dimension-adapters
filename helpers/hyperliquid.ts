@@ -1,3 +1,7 @@
+// Changes to this helper's revenue logic require further approval before merging:
+// Trueo markets depend on the Hyperliquid revenue it feeds (Perps, Spot, Outcomes, HLP) and on
+// the tradeXYZ HIP-3 deployer revenue (exportHIP3DeployerAdapter).
+
 import { Balances } from "@defillama/sdk";
 import axios from "axios";
 import { decompressFrame } from "lz4-napi";
@@ -109,11 +113,8 @@ export const fetchBuilderCodeRevenue = async ({
     };
   }
 
-  const date = new Date(startTimestamp * 1000);
-  const dateStr =
-    date.getFullYear().toString() +
-    (date.getMonth() + 1).toString().padStart(2, "0") +
-    date.getDate().toString().padStart(2, "0");
+  // UTC day, local getters shift it by a day on hosts west of UTC
+  const dateStr = new Date(startTimestamp * 1000).toISOString().split("T")[0].replace(/-/g, "");
 
   const url = `https://stats-data.hyperliquid.xyz/Mainnet/builder_fills/${builder_address}/${dateStr}.csv.lz4`;
 
@@ -231,6 +232,13 @@ export const CoinGeckoMaps: Record<string, string> = {
   UDZ: "doublezero",
   USPYX: "sp500-xstock",
   UMOG: "mog-coin",
+  UMON: "monad",
+  UMEGA: "megaeth",
+  UZEC: "unit-zcash",
+  UVIRT: "virtual-protocol",
+  UAVAX: "unit-avalanche",
+  UANSEM: "the-black-bull",
+  AURA: "aura-on-sol", // Unit AURA, bridged from Solana
   USDH: "usdh-2",
   USDA: "angle-usd",
 };
@@ -729,8 +737,33 @@ export const exportHIP3DeployerAdapter = (
   return adapter;
 };
 
+/**
+ * A builder address, optionally with the period it carried the code for.
+ * A plain string means "always", which is every existing builder.
+ *
+ * A builder that moved its code from one wallet to another has one address
+ * per period, and HL publishes a builder_fills file only for the address that
+ * was active: asking for the other one answers 403, the same status as a file
+ * that is not written yet. The periods are the configuration's to know, so an
+ * address is simply not queried outside its own. Both bounds are inclusive
+ * and written as YYYY-MM-DD, like `start`.
+ */
+export type BuilderAddressConfig =
+  | string
+  | { address: string; start?: string; end?: string };
+
+const builderAddressActiveOn = (
+  entry: BuilderAddressConfig,
+  dayStr: string,
+): string | undefined => {
+  if (typeof entry === "string") return entry;
+  if (entry.start && dayStr < entry.start) return undefined;
+  if (entry.end && dayStr > entry.end) return undefined;
+  return entry.address;
+};
+
 export const exportBuilderAdapter = (
-  builderAddresses: Array<string>,
+  builderAddresses: Array<BuilderAddressConfig>,
   props: { start?: string; deadFrom?: string; methodology?: any; extraReturnFields?: Record<string, any>, breakdownFees?: boolean, market?: HyperliquidMarket },
 ) => {
   const extraFields = props.extraReturnFields || {};
@@ -748,7 +781,12 @@ export const exportBuilderAdapter = (
           const dailyRevenue = options.createBalances();
           const dailyProtocolRevenue = options.createBalances();
 
-          for (const address of builderAddresses) {
+          const dayStr = options.dateString;
+
+          for (const entry of builderAddresses) {
+            const address = builderAddressActiveOn(entry, dayStr);
+            if (!address) continue;
+
             const result = await fetchBuilderCodeRevenue({
               options,
               builder_address: address,
@@ -899,3 +937,15 @@ export const exportValidatorStakingAdapter = (exportOptions: ExportValidatorStak
 
   return adapter;
 };
+
+// https://hyperliquid.gitbook.io/hyperliquid-docs/hypercore/aligned-quote-assets
+export const HYPERLQIUID_AQAV2_ACTIVE_DATE = 1786838400; // 2026-08-16
+export const queryHyperliquidaqav2InterestUSD = async (options: FetchOptions): Promise<Balances> => {
+  const interest = options.createBalances();
+  const endpoint = getEnv("LLAMA_HL_INDEXER");
+  if (options.startOfDay >= HYPERLQIUID_AQAV2_ACTIVE_DATE && endpoint) {
+    const data = await httpGet(`${endpoint}/v1/data/snapshot/aqav2InterestHistory/${options.startOfDay}`);
+    interest.addCGToken("usd-coin", data.interest);
+  }
+  return interest;
+}

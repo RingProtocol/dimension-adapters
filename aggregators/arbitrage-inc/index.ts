@@ -1,116 +1,130 @@
-import type { SimpleAdapter, FetchOptions } from "../../adapters/types";
+import { Dependencies, type FetchOptions, type SimpleAdapter } from "../../adapters/types";
 import { CHAIN } from "../../helpers/chains";
-import { addTokensReceived } from "../../helpers/token";
+import { addTokensReceived, getETHReceived } from "../../helpers/token";
 
-// Developer 1 / Fee Receiver for DEX Aggregator Swaps
-const DEX_FEE_RECEIVER = '0xafF5340ECFaf7ce049261cff193f5FED6BDF04E7';
+// Protocol fee receivers on BSC:
+// - SWAP_FEE_RECEIVER: Dedicated BSC swap fee receiver (0.5% fee rate)
+const SWAP_FEE_RECEIVER = "0x0F477f8c88b48E299AcE83B14303157d032382EC";
+// - LIMIT_ORDER_FEE_RECEIVER: Dedicated BSC limit-order fee receiver (0.1% fee rate)
+const LIMIT_ORDER_FEE_RECEIVER = "0x75F7F06a5C5c440c1aDbd586826CD26253EDE219";
 
-// Accumulator address that collects 100% of the 4% ARB INC token transfer tax
-const TAX_ACCUMULATOR = '0x4c1caA917FD012b285Ba35E93535675e5B59806C';
+// Legacy protocol fee receiver used before the October 1, 2026 migration
+const LEGACY_RECEIVER = "0xafF5340ECFaf7ce049261cff193f5FED6BDF04E7";
 
-// Arbitrage Inception (ARB INC) token contract on BSC
-const ARB_TOKEN = '0x5EE54869Ecd5E752C31aF095187326D4A4D50e1c';
+// Legacy tax accumulator address used strictly to exclude transfer tax forwards from legacy swap fees.
+const TAX_ACCUMULATOR = "0x4c1caA917FD012b285Ba35E93535675e5B59806C";
 
-// Timestamp when DEX swap dev fee changed from 0.1% (10 bps) to 0.5% (50 bps)
-// June 8, 2026 00:00:00 UTC (commit 9a41ee3)
-const FEE_RATE_CHANGE_TIMESTAMP = 1780876800;
+const RECEIVER_MIGRATION_TIMESTAMP = 1790812800; // 2026-10-01 00:00:00 UTC
+const LEGACY_FEE_RATE_CHANGE_TIMESTAMP = 1780876800; // 2026-06-08 00:00:00 UTC
+
+const SWAP_FEE_RATE = 0.005; // 0.5%
+const LIMIT_ORDER_FEE_RATE = 0.001; // 0.1%
+// Historical protocol fee rate before June 8, 2026 (0.1%), matching initial protocol launch and v1 adapter parameters
+const LEGACY_FEE_RATE = 0.001; // 0.1%
+
+const safeAddTokensReceived = async (params: any) => {
+	return await addTokensReceived(params);
+};
+
+const safeGetETHReceived = async (params: {
+	options: FetchOptions;
+	target?: string;
+	targets?: string[];
+	balances?: any;
+	notFromSenders?: string[];
+}) => {
+	return await getETHReceived(params);
+};
 
 const fetch = async (options: FetchOptions) => {
-    // Dynamic fee rate based on date: 0.1% prior to June 8, 2026, 0.5% thereafter
-    const timestamp = options.startTimestamp ?? options.startOfDay;
-    const feeRate = timestamp < FEE_RATE_CHANGE_TIMESTAMP ? 0.001 : 0.005;
+	const timestamp = options.endTimestamp ?? (options.startTimestamp + 86400);
 
-    // 1. DEX Aggregator Swap Dev Fees
-    // Filter out internal transfers originating from the tax accumulator to avoid double-counting
-    const swapFees = await addTokensReceived({
-        options,
-        targets: [DEX_FEE_RECEIVER],
-        logFilter: (log: any) => {
-            const from = String(log.from ?? log.fromAddress ?? log.from_address ?? '').toLowerCase();
-            return from !== TAX_ACCUMULATOR.toLowerCase();
-        },
-    });
+	// Pre-migration: legacy receiver with historical fee-rate change (0.1% before June 8, 2026, 0.5% thereafter)
+	if (timestamp <= RECEIVER_MIGRATION_TIMESTAMP) {
+		const dailyFees = await safeAddTokensReceived({
+			options,
+			targets: [LEGACY_RECEIVER],
+			logFilter: (log: any) => {
+				const from = String(log.from ?? log.fromAddress ?? log.from_address ?? "").toLowerCase();
+				return from !== TAX_ACCUMULATOR.toLowerCase();
+			},
+		});
+		await safeGetETHReceived({ options, target: LEGACY_RECEIVER, balances: dailyFees, notFromSenders: [TAX_ACCUMULATOR] });
+		const feeRate = options.startTimestamp < LEGACY_FEE_RATE_CHANGE_TIMESTAMP ? LEGACY_FEE_RATE : SWAP_FEE_RATE;
+		const dailyVolume = dailyFees.clone(1 / feeRate);
 
-    // DEX trading volume is calculated from collected swap fees divided by the fee rate
-    const dailyVolume = swapFees.clone(1 / feeRate);
+		return {
+			dailyFees,
+			dailyRevenue: dailyFees,
+			dailyProtocolRevenue: dailyFees,
+			dailyVolume,
+		};
+	}
 
-    // 2. Token Transfer Tax (4% on ARB INC transfers received by accumulator)
-    const tokenTax = await addTokensReceived({
-        options,
-        target: TAX_ACCUMULATOR,
-        tokens: [ARB_TOKEN],
-    });
+	// Current model (Oct 1, 2026 onward):
+	// 1. Swap fees (0.5%) across BEP-20 tokens and native BNB
+	const swapFees = await safeAddTokensReceived({ options, targets: [SWAP_FEE_RECEIVER] });
+	await safeGetETHReceived({ options, target: SWAP_FEE_RECEIVER, balances: swapFees });
 
-    // 3. Token Tax RevShare Distribution:
-    // 40% is allocated to Developer 2 / Treasury (0x66BB...): distributed to ARB INC holders via the DEX Leaderboard engine.
-    // The distribution daemon (scripts/watcher.js) applies SAFE_FACTOR = 0.73 (73% net yield distributed = 29.2% of total tax,
-    // with the remaining 27% / 10.8% of tax serving as an on-chain gas fee reserve buffer).
-    const SAFE_FACTOR = 0.73;
-    const dailyHoldersRevenue = options.createBalances();
-    dailyHoldersRevenue.addBalances(tokenTax.clone(0.40 * SAFE_FACTOR), 'Token Tax To Holders Yield');
+	// 2. Limit order fees (0.1%) across BEP-20 tokens and native BNB
+	const limitOrderFees = await safeAddTokensReceived({ options, targets: [LIMIT_ORDER_FEE_RECEIVER] });
+	await safeGetETHReceived({ options, target: LIMIT_ORDER_FEE_RECEIVER, balances: limitOrderFees });
 
-    // 60% of Token Tax is allocated to core developers and operational management:
-    // 40% Developer 1 (0xafF5...), 10% Developer 3 (0x3b52...), 10% Developer 4 (0x49fc...)
-    const taxProtocolRevenue = tokenTax.clone(0.60);
+	const dailyFees = options.createBalances();
+	dailyFees.add(swapFees, "Kyber Swap Fees");
+	dailyFees.add(limitOrderFees, "Kyber Limit Order Fees");
 
-    // 4. Daily Protocol Revenue: 100% of DEX Swap Dev Fees + 60% of Token Tax
-    const dailyProtocolRevenue = options.createBalances();
-    dailyProtocolRevenue.addBalances(swapFees, 'DEX Swap Fees To Protocol');
-    dailyProtocolRevenue.addBalances(taxProtocolRevenue, 'Token Tax To Protocol Operations');
+	const dailyVolume = options.createBalances();
+	dailyVolume.add(swapFees.clone(1 / SWAP_FEE_RATE), "Swap Volume");
+	dailyVolume.add(limitOrderFees.clone(1 / LIMIT_ORDER_FEE_RATE), "Limit Order Volume");
 
-    // 5. Gross Protocol Fees: DEX Swap Fees + 100% Token Tax
-    const dailyFees = options.createBalances();
-    dailyFees.addBalances(swapFees, 'DEX Swap Fees');
-    dailyFees.addBalances(tokenTax, 'Token Transfer Tax');
-
-    // 6. Gross Profit / Total Revenue: dailyFees (dailyFees = dailyRevenue)
-    const dailyRevenue = options.createBalances();
-    dailyRevenue.addBalances(swapFees, 'DEX Swap Fees');
-    dailyRevenue.addBalances(tokenTax, 'Token Transfer Tax');
-
-    return {
-        dailyFees,
-        dailyRevenue,
-        dailyProtocolRevenue,
-        dailyHoldersRevenue,
-        dailyVolume,
-    };
+	return {
+		dailyFees,
+		dailyRevenue: dailyFees,
+		dailyProtocolRevenue: dailyFees,
+		dailyVolume,
+	};
 };
 
 const methodology = {
-    Fees: "Total fees collected from DEX aggregator swaps (0.1% before June 8, 2026, and 0.5% thereafter) and the 4% token tax on ARB INC transfers.",
-    Revenue: "All revenue generated by the protocol from DEX aggregator swap fees and the 4% token tax.",
-    ProtocolRevenue: "Revenue retained for protocol operations, development, and management (100% of DEX swap fees and 60% of token tax via RevShare).",
-    HoldersRevenue: "Net yield distributed to active ARB INC holders via the DEX leaderboard real-yield engine (40% RevShare treasury allocation with SAFE_FACTOR = 0.73 applied, delivering 29.2% of total token tax as net yield; the remaining 27% of the allocation serves as an on-chain gas fee reserve buffer).",
-    Volume: "Trades executed on the Arbitrage Inc DEX platform across 100+ liquidity pools, calculated from collected swap fees divided by the fee rate (0.1% prior to June 8, 2026, 0.5% thereafter).",
+	Volume:
+		"Trading volume inferred from collected protocol fees: DEX swap fees divided by 0.5% (200x) and limit order fees divided by 0.1% (1000x). Pre-October 1, 2026 volume is inferred from the legacy receiver at 0.1% before June 8, 2026 and 0.5% thereafter.",
+	Fees:
+		"Protocol routing fees collected from trades executed via Arbitrage Inc on BSC: 0.5% on DEX swaps to 0x0F477f8c88b48E299AcE83B14303157d032382EC and 0.1% on limit orders to 0x75F7F06a5C5c440c1aDbd586826CD26253EDE219 across BEP-20 tokens and native BNB.",
+	Revenue:
+		"100% of collected protocol fees are retained by the protocol.",
+	ProtocolRevenue:
+		"100% of collected platform fees are protocol revenue.",
 };
 
 const breakdownMethodology = {
-    Fees: {
-        'DEX Swap Fees': "Commission collected on swaps executed through the Arbitrage Inc aggregator frontend (0.1% prior to June 8, 2026, 0.5% thereafter).",
-        'Token Transfer Tax': "4% transfer tax collected on ARB INC token buys and sells, received by the tax accumulator address.",
-    },
-    Revenue: {
-        'DEX Swap Fees': "Protocol revenue from aggregator swap fees collected from trades.",
-        'Token Transfer Tax': "Total revenue collected from the 4% ARB INC token transfer tax prior to distribution.",
-    },
-    ProtocolRevenue: {
-        'DEX Swap Fees To Protocol': "100% of DEX swap dev fees allocated to protocol operations and core development.",
-        'Token Tax To Protocol Operations': "60% of the token transfer tax distributed via RevShare to core developers and operational management (40% Dev 1, 10% Dev 3, 10% Dev 4).",
-    },
-    HoldersRevenue: {
-        'Token Tax To Holders Yield': "Net yield distributed to active ARB INC holders via the DEX leaderboard engine (40% RevShare treasury allocation with SAFE_FACTOR = 0.73 applied, delivering 29.2% of total token tax as net yield; the remaining 27% of the allocation serves as an on-chain gas fee reserve buffer).",
-    },
+	Volume: {
+		"Swap Volume": "Volume routed through DEX swaps (fees / 0.005).",
+		"Limit Order Volume": "Volume routed through limit orders (fees / 0.001).",
+	},
+	Fees: {
+		"Kyber Swap Fees": "0.5% protocol routing fee collected on DEX swaps across tokens and native BNB.",
+		"Kyber Limit Order Fees": "0.1% protocol fee collected on executed limit orders across tokens and native BNB.",
+	},
+	Revenue: {
+		"Kyber Swap Fees": "0.5% protocol routing fee collected on DEX swaps.",
+		"Kyber Limit Order Fees": "0.1% protocol fee collected on executed limit orders.",
+	},
+	ProtocolRevenue: {
+		"Kyber Swap Fees": "0.5% protocol routing fee collected on DEX swaps.",
+		"Kyber Limit Order Fees": "0.1% protocol fee collected on executed limit orders.",
+	},
 };
 
 const adapter: SimpleAdapter = {
-    version: 2,
-    pullHourly: true,
-    chains: [CHAIN.BSC],
-    fetch,
-    start: '2026-03-23',
-    methodology,
-    breakdownMethodology,
+	version: 2,
+	pullHourly: true,
+	chains: [CHAIN.BSC],
+	fetch,
+	start: "2026-03-23",
+	dependencies: [Dependencies.ALLIUM],
+	methodology,
+	breakdownMethodology,
 };
 
 export default adapter;

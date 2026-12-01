@@ -20,6 +20,7 @@ const config: Record<string, { factories: string[], start: string }> = {
       "0x2A7F22f81A3d301b8f0EAf4f09a78558c91Fc69a",
       "0xB4082B8126AF8B5345CfB159AC5d4b4F05F54bC5",
       "0xC0f778b51bF9751BBccBF4e78A107026aDaDbe43",
+      "0xcC2Af6B6B3a888D96166205B9bA27d7dba3a67DE",
     ],
     start: "2026-01-16",
   },
@@ -38,6 +39,7 @@ const config: Record<string, { factories: string[], start: string }> = {
       "0x2A7F22f81A3d301b8f0EAf4f09a78558c91Fc69a",
       "0xB4082B8126AF8B5345CfB159AC5d4b4F05F54bC5",
       "0xC0f778b51bF9751BBccBF4e78A107026aDaDbe43",
+      "0xcC2Af6B6B3a888D96166205B9bA27d7dba3a67DE",
     ],
     start: "2026-04-20",
   },
@@ -72,6 +74,7 @@ const config: Record<string, { factories: string[], start: string }> = {
       "0xd51FaCdE443729A8302A8138f3e050e831Db413D",
       "0x6E659cD796aAB41419C70def7748Fff37Bf3967a",
       "0xdBdbb4F6B80CA00B2a8B1f929C1957eCecd1BAaB",
+      "0xF9a0197f9dB6bd8171EBa53D21cb098597D23871",
     ],
     start: "2026-09-23",
   },
@@ -119,6 +122,9 @@ const abis = {
   feeSharesMinted:
     "event FeeSharesMinted(address indexed recipient, uint256 shares)",
   upgraded: "event Upgraded(address indexed implementation)",
+  escrow: "function escrow() view returns (address)",
+  upfrontFeeCollected:
+    "event UpfrontFeeCollected(uint256 managerAmount, uint256 protocolAmount, uint256 totalFee)",
 };
 
 // `scaleFactor()` on the credit strategies is an accrual index scaled by 1e36,
@@ -245,9 +251,15 @@ const fetch = async (options: FetchOptions) => {
     calls: strategies,
     permitFailure: true,
   });
+  const escrows = await toApi.multiCall({
+    abi: abis.escrow,
+    calls: strategies,
+    permitFailure: true,
+  });
 
   const lending: number[] = [];
   const priced: number[] = [];
+  const upfront: number[] = [];
   strategies.forEach((_, i) => {
     // Every strategy has a vault, so a null here is a failed read rather than a
     // strategy to skip, and skipping it would drop its whole day of yield.
@@ -259,7 +271,12 @@ const fetch = async (options: FetchOptions) => {
     // classification signal here rather than a failed read. It is taken at the
     // closing block alone: a strategy created mid-window answers at the end but
     // not at the start, and requiring both would route it down the wrong path.
-    if (sfEnd[i] !== null) lending.push(i);
+    // `escrow()` only exists on the collateral fixed-term strategies, which
+    // answer neither `scaleFactor()` nor carry a share price worth measuring:
+    // their only charge is a one-off fee taken at loan acceptance, and on the
+    // share-price path that fee would read as a loss to depositors.
+    if (escrows[i]) upfront.push(i);
+    else if (sfEnd[i] !== null) lending.push(i);
     else priced.push(i);
   });
 
@@ -359,6 +376,10 @@ const fetch = async (options: FetchOptions) => {
       `Accountable: no feeManager for ${strategies[orphan]} on ${options.chain}, refusing to book its yield as fee-free`,
     );
 
+  // Not tracked: the credit strategies' establishment fee, paid in the asset on
+  // repayment through `FeeManager.collect` and kept in full by the protocol.
+  // No live vault sets one (`establishmentFee` is 0 on all of them as of
+  // 2026-10-19), so it books nothing today.
   if (active.length) {
     const fmCall = (abi: string, extra?: boolean) =>
       toApi.multiCall({
@@ -562,27 +583,26 @@ const fetch = async (options: FetchOptions) => {
 
     // Grouped by `log.address` rather than by call index: `getLogs` does not
     // align its result with the target array, and indexing it would attribute
-    // one strategy's mints to another.
-    const mintedShares: Record<string, bigint> = {};
+    // one strategy's mints to another. Within a strategy, grouped by recipient:
+    // the recipient is what tells the treasury's share from the manager's.
+    const pricedMintedByRecipient: Record<string, Record<string, bigint>> = {};
     for (const log of mintLogs || []) {
-      const key = log.address.toLowerCase();
-      mintedShares[key] = (mintedShares[key] || 0n) + BigInt(log.args.shares);
+      const strategyKey = log.address.toLowerCase();
+      const recipientKey = (log.args.recipient as string).toLowerCase();
+      pricedMintedByRecipient[strategyKey] ??= {};
+      pricedMintedByRecipient[strategyKey][recipientKey] =
+        (pricedMintedByRecipient[strategyKey][recipientKey] || 0n) +
+        BigInt(log.args.shares);
     }
-    const minted = priced.map(
-      (i) => mintedShares[strategies[i].toLowerCase()] || 0n,
+    const minted = priced.map((i) =>
+      Object.values(pricedMintedByRecipient[strategies[i].toLowerCase()] || {})
+        .reduce((sum, s) => sum + s, 0n),
     );
-
-    const pricedFmCall = (abi: string, extra?: boolean) =>
-      toApi.multiCall({
-        abi,
-        calls: priced.map((i) => ({
-          target: feeManagers[i],
-          params: (extra === undefined
-            ? [strategies[i]]
-            : [strategies[i], extra]) as any,
-        })),
-        permitFailure: true,
-      });
+    const pricedTreasuries = await toApi.multiCall({
+      abi: abis.treasury,
+      calls: priced.map((i) => feeManagers[i]),
+      permitFailure: true,
+    });
 
     const openAssets = await fromApi.multiCall({
       abi: abis.convertToAssets,
@@ -608,10 +628,6 @@ const fetch = async (options: FetchOptions) => {
       })),
       permitFailure: true,
     });
-    const pricedPerfFees = await pricedFmCall(abis.performanceFee);
-    const pricedSplits = await pricedFmCall(abis.managerSplit, true);
-    const pricedLegacySplits = await pricedFmCall(abis.managerSplitLegacy);
-
     priced.forEach((_, k) => {
       const token = assetAddrs[k];
       if (!token)
@@ -625,32 +641,125 @@ const fetch = async (options: FetchOptions) => {
         throw new Error(
           `Accountable: could not read the opening supply of ${pricedVaults[k]} on ${options.chain}`,
         );
-      if (pricedPerfFees[k] === null)
-        throw new Error(
-          `Accountable: could not read the performance fee of ${strategies[priced[k]]} on ${options.chain}`,
-        );
-      // Only one of the two `managerSplit` overloads exists per generation, so
-      // one null is expected here and two are a failed read.
-      if (pricedSplits[k] === null && pricedLegacySplits[k] === null)
-        throw new Error(
-          `Accountable: could not read the manager split of ${strategies[priced[k]]} on ${options.chain}`,
-        );
-
       const depositors = big(closeAssets[k]) - big(openAssets[k]);
       const gross = depositors + big(mintedAssets[k]);
 
-      // The fee is booked as it accrues, from the rates the FeeManager holds
-      // for the strategy, rather than when it crystallizes into minted shares.
-      // The minted shares are therefore not authoritative for the split: a
-      // looping vault can run for weeks against a configured performance fee
-      // and manager split without minting once, and attributing from the mints
-      // alone would report no revenue for it at all. Deriving both from the
-      // rates also keeps this path on the same accrual basis as the credit one.
-      const fee = (gross * big(pricedPerfFees[k])) / FEE_DENOMINATOR;
-      const split = big(pricedSplits[k] ?? pricedLegacySplits[k]);
-      const manager = (fee * split) / FEE_DENOMINATOR;
-      book(token, gross, manager, fee - manager, METRIC.ASSETS_YIELDS);
+      // The fee is booked from the shares the strategy actually minted, not
+      // from `gross * performanceFee`. The performance fee is only charged on
+      // the share price above the high-water mark (`peakSharePrice`), and the
+      // management fee is charged on total assets regardless of performance,
+      // so a rate applied to the day's NAV change would book a fee on a
+      // recovery below the peak, a negative fee on a down day, and no
+      // management fee at all. Every accrual (NAV publish, deposit, redeem
+      // request) mints both fees straight to the manager and the treasury, so
+      // the mints are the exact amount charged; a window with no mint charged
+      // nothing. Fixed-term strategies also land on this path but pay their
+      // fees in the asset through `FeeManager.collect` on each interest
+      // payment rather than as minted shares, so their fees are not tracked
+      // here; none is live as of 2026-10-19.
+      const totalShares = minted[k];
+      if (totalShares === 0n) {
+        book(token, gross, 0n, 0n, METRIC.ASSETS_YIELDS);
+        return;
+      }
+      if (mintedAssets[k] === null)
+        throw new Error(
+          `Accountable: could not convert minted fee shares to assets for ${strategies[priced[k]]} on ${options.chain}`,
+        );
+      const treasury = (pricedTreasuries[k] || "").toLowerCase();
+      if (!treasury)
+        throw new Error(
+          `Accountable: could not read the treasury of feeManager ${feeManagers[priced[k]]} on ${options.chain}, refusing to attribute a real fee mint for ${strategies[priced[k]]}`,
+        );
+      const byRecipient =
+        pricedMintedByRecipient[strategies[priced[k]].toLowerCase()] || {};
+      const protocolShares = byRecipient[treasury] || 0n;
+      const mintedValue = big(mintedAssets[k]);
+      const protocol = (mintedValue * protocolShares) / totalShares;
+      const manager = mintedValue - protocol;
+      book(token, gross, manager, protocol, METRIC.ASSETS_YIELDS);
     });
+  }
+
+  // Collateral fixed-term: interest is forced to zero, and the only charge is
+  // the management fee, taken once out of the principal when the borrower
+  // accepts (`principal * rate * duration / (1e6 * 365 days)`) and paid
+  // straight to the manager and the treasury, as `UpfrontFeeCollected` states.
+  // The rate it used is snapshotted into internal storage with no getter, so
+  // the event is the only exact record of the amount. It is spread evenly over
+  // the loan term rather than booked on the acceptance day, which keeps this
+  // path on the same accrual basis as the other two; the term is fixed at
+  // acceptance, so the slices add up to exactly the fee charged.
+  if (upfront.length) {
+    const upfrontAssets = await toApi.multiCall({
+      abi: abis.asset,
+      calls: upfront.map((i) => vaults[i]),
+      permitFailure: true,
+    });
+
+    const accepted: { i: number; k: number; start: bigint; duration: bigint; covered: bigint }[] = [];
+    upfront.forEach((i, k) => {
+      const loan = loansEnd[i];
+      if (!loan)
+        throw new Error(
+          `Accountable: could not read the loan of ${strategies[i]} on ${options.chain}`,
+        );
+      // `startTime` stays zero until the loan is accepted, and acceptance is
+      // what charges the fee.
+      const start = big(loan.startTime);
+      const duration = big(loan.duration);
+      if (start === 0n || duration === 0n) return;
+      const end = start + duration;
+      const from = start > windowStart ? start : windowStart;
+      const to = end < windowEnd ? end : windowEnd;
+      if (to <= from) return;
+      accepted.push({ i, k, start, duration, covered: to - from });
+    });
+
+    if (accepted.length) {
+      const starts = accepted.map((a) => Number(a.start));
+      const [fromBlock, latestBlock, closeBlock] = await Promise.all([
+        options.getBlock(Math.min(...starts) - 3600, options.chain, {}),
+        options.getBlock(Math.max(...starts) + 3600, options.chain, {}),
+        options.getToBlock(),
+      ]);
+      const logs = await options.getLogs({
+        targets: accepted.map((a) => strategies[a.i]),
+        eventAbi: abis.upfrontFeeCollected,
+        fromBlock,
+        toBlock: Math.min(latestBlock, closeBlock),
+        entireLog: true,
+        parseLog: true,
+        cacheInCloud: true,
+      });
+
+      const acceptance: Record<string, any> = {};
+      for (const log of logs || []) {
+        const key = log.address.toLowerCase();
+        const prev = acceptance[key];
+        if (!prev || Number(log.blockNumber) > Number(prev.blockNumber))
+          acceptance[key] = log;
+      }
+
+      accepted.forEach(({ i, k, duration, covered }) => {
+        const log = acceptance[strategies[i].toLowerCase()];
+        // Acceptance always emits it, a zero fee included, so a miss is a
+        // failed read rather than a free loan.
+        if (!log)
+          throw new Error(
+            `Accountable: no UpfrontFeeCollected for accepted loan ${strategies[i]} on ${options.chain}, refusing to report zero`,
+          );
+
+        const token = upfrontAssets[k];
+        if (!token)
+          throw new Error(
+            `Accountable: could not read the asset of ${strategies[i]} on ${options.chain}`,
+          );
+        const manager = (big(log.args.managerAmount) * covered) / duration;
+        const protocol = (big(log.args.protocolAmount) * covered) / duration;
+        book(token, manager + protocol, manager, protocol, METRIC.MANAGEMENT_FEES);
+      });
+    }
   }
 
   return {
@@ -663,7 +772,7 @@ const fetch = async (options: FetchOptions) => {
 };
 
 const methodology = {
-  Fees: "Value earned by Accountable vaults over the day, read on chain: for credit vaults the interest accrued by borrowers, for NAV, looping and fixed-term vaults the increase in share price plus the fee shares minted out of it.",
+  Fees: "Value earned by Accountable vaults over the day, read on chain: for credit vaults the interest accrued by borrowers, for NAV, looping and fixed-term vaults the increase in share price plus the fee shares minted out of it, and for collateral fixed-term vaults the one-off management fee charged at loan acceptance, spread evenly over the loan term.",
   Revenue:
     "The Accountable protocol's share of the performance and management fees.",
   ProtocolRevenue:
@@ -678,6 +787,8 @@ const breakdownMethodology = {
       "Interest accrued by borrowers on drawn credit vault capital, before fees are taken out of it.",
     [METRIC.ASSETS_YIELDS]:
       "Yield accrued by NAV, looping and fixed-term vaults, measured as share price appreciation, before fees are taken out of it.",
+    [METRIC.MANAGEMENT_FEES]:
+      "Management fee on collateral fixed-term vaults, charged once out of the deposited collateral when the borrower accepts the loan and spread evenly over the loan term. These vaults pay no interest.",
   },
   Revenue: {
     [PROTOCOL]:

@@ -57,17 +57,39 @@ const cache = {
 
 } as any
 
+// A failed lookup is remembered only briefly. Long enough that an adapter looping over many targets does not repeat a
+// slow lookup (RPC + coins.llama.fi with retry) on every call, short enough that a later adapter in the same process
+// retries after a transient failure instead of inheriting it and failing with "fromBlock or fromTimestamp is required".
+const FAILED_LOOKUP_TTL_MS = 60 * 1000
+const failedAt = {} as Record<string, Record<number, number>>
+
 async function getBlock(timestamp: number, chain: Chain, chainBlocks = {} as ChainBlocks) {
+  if (blacklistedChains.includes(chain)) return null
+
+  const lastFailure = failedAt[chain]?.[timestamp]
+  if (lastFailure && Date.now() - lastFailure < FAILED_LOOKUP_TTL_MS) return null
+
+  if (!cache[chain]) cache[chain] = {}
+  if (!cache[chain][timestamp]) cache[chain][timestamp] = _getBlock(timestamp, chain, {})
+  const lookup = cache[chain][timestamp]
+
+  let block: number | null = null
   try {
-    if (!cache[chain]) cache[chain] = {}
-    if (!cache[chain][timestamp]) cache[chain][timestamp] = _getBlock(timestamp, chain, {})
-    const block = await cache[chain][timestamp]
-    if (block) chainBlocks[chain] = block
-    return block
+    // "|| null" also covers the NaN that _getBlock returns when coins.llama.fi has no height for the chain
+    block = (await lookup) || null
   } catch (e) {
-    console.log('error fetching block' + chain + ' ' + (e as any)?.message)
-    return null
+    console.log('error fetching block ' + chain + ' ' + (e as any)?.message)
   }
+
+  if (block) {
+    chainBlocks[chain] = block
+    return block
+  }
+
+  if (cache[chain][timestamp] === lookup) delete cache[chain][timestamp]
+  if (!failedAt[chain]) failedAt[chain] = {}
+  failedAt[chain][timestamp] = Date.now()
+  return null
 }
 
 async function _getBlock(timestamp: number, chain: Chain, chainBlocks = {} as ChainBlocks) {
@@ -79,15 +101,14 @@ async function _getBlock(timestamp: number, chain: Chain, chainBlocks = {} as Ch
 
   let block: number | undefined
   try {
-    if (chain === CHAIN.WAVES)
-      timestamp = Math.floor(timestamp * 1000)
-
     if (chain === CHAIN.TON)
       block = await getTonBlock(timestamp)
     else if (chain === CHAIN.CHIA)
       block = await getChiaBlock(timestamp)
     else if (chain === CHAIN.ASTER)
       block = await getAsterBlock(timestamp)
+    else if (chain === CHAIN.WAVES)
+      block = await getWavesBlock(timestamp)
     else
       block = await sdk.blocks.getBlockNumber(chain, timestamp)
   } catch (e) {
@@ -126,6 +147,13 @@ async function getAsterBlock(unixTS: number) {
   const height = Math.round(newest.height - (newest.timestamp - targetMs) / blockMs)
   if (!Number.isFinite(height) || height < 0) throw new Error(`Aster: invalid block for timestamp ${unixTS}`)
   return height
+}
+
+async function getWavesBlock(unixTS: number) {
+  const res = await httpGet(`https://nodes.wavesnodes.com/blocks/heightByTimestamp/${unixTS * 1000}`, { timeout: 10000 })
+  const block = Number(res?.height)
+  if (!Number.isFinite(block)) throw new Error(`Waves: invalid block for timestamp ${unixTS}`)
+  return block
 }
 
 /**
